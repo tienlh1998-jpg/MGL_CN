@@ -7,9 +7,11 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { ClubActivityStatsPage } from '@/features/clubs/ClubActivityStatsPage'
 import { ClubCard } from '@/features/clubs/ClubCard'
-import { useClubs } from '@/features/clubs/club-query'
+import { useClubColleagueSuggestions, useClubs } from '@/features/clubs/club-query'
 import { CLUB_CATEGORY_LABELS } from '@/features/clubs/mock-clubs-data'
-import type { ClubCategory } from '@/features/clubs/club-types'
+import type { ClubColleagueSuggestion } from '@/features/clubs/club-service'
+import type { ClubCategory, ClubItem } from '@/features/clubs/club-types'
+import { useAuth } from '@/features/auth/AuthContext'
 import { cn } from '@/lib/cn'
 
 const CATEGORIES: Array<{ value: ClubCategory | ''; label: string }> = [
@@ -39,8 +41,23 @@ export function ClubDiscoveryPage() {
   const [q, setQ] = useState('')
   const [category, setCategory] = useState<ClubCategory | ''>('')
   const deferredQ = useDeferredValue(q)
+  const { user } = useAuth()
   const allClubsQuery = useClubs({ q: '', category: '', joinedOnly: false })
   const clubsQuery = useClubs({ q: deferredQ, category, joinedOnly })
+  const suggestionsQuery = useClubColleagueSuggestions()
+  const colleagueClubs = (
+    activeTab === 'all' ? (suggestionsQuery.data ?? []) : []
+  )
+    .map((suggestion) => ({
+      suggestion,
+      club: allClubsQuery.data?.find(
+        (club) => club.id === suggestion.clubId && !club.isJoined && !club.joinRequestStatus,
+      ),
+    }))
+    .filter((entry): entry is { suggestion: ClubColleagueSuggestion; club: ClubItem } =>
+      Boolean(entry.club),
+    )
+    .slice(0, 4)
   const myClubCount =
     allClubsQuery.data?.filter(
       (club) => club.isJoined || club.joinRequestStatus === 'PENDING',
@@ -180,6 +197,54 @@ export function ClubDiscoveryPage() {
               ))}
             </div>
           </section>
+
+          {colleagueClubs.length > 0 && (
+            <section
+              aria-labelledby="colleague-clubs-title"
+              className="rounded-xl border border-teal/30 bg-teal/5 p-4 shadow-card sm:p-5"
+            >
+              <h2 id="colleague-clubs-title" className="font-heading text-lg font-bold text-navy">
+                <Users aria-hidden="true" className="mr-1.5 inline size-4 text-teal" />
+                Đồng nghiệp của bạn cũng tham gia
+              </h2>
+              <p className="mt-1 text-sm text-text-muted">
+                {user?.department
+                  ? `Thành viên đến từ ${user.department} — xếp theo số đồng nghiệp đang sinh hoạt.`
+                  : 'Xếp theo số đồng nghiệp đang sinh hoạt.'}
+              </p>
+              <ul className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                {colleagueClubs.map(({ club, suggestion }) => (
+                  <li key={club.id}>
+                    <Link
+                      to={`/clubs/${club.id}`}
+                      className="flex h-full items-center gap-3 rounded-lg border border-border bg-surface p-3 transition-shadow hover:shadow-card-hover"
+                    >
+                      <img
+                        src={club.logoUrl || club.imageUrl}
+                        alt=""
+                        loading="lazy"
+                        className="size-11 shrink-0 rounded-lg bg-background object-cover"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-bold text-navy">
+                          {club.name}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-text-muted">
+                          {CLUB_CATEGORY_LABELS[club.category]}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-right leading-tight">
+                        <span className="block text-lg font-black text-teal">
+                          {suggestion.colleagueCount}
+                        </span>
+                        <span className="block text-[11px] text-text-muted">đồng nghiệp</span>
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
 
           <section aria-labelledby="club-list-title">
             <div className="mb-4 flex items-center justify-between gap-3">

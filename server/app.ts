@@ -38,7 +38,7 @@ import { registerSupportChatRoutes } from './support-chat.js'
 import { registerClubActivityStatsRoutes } from './club-activity-stats.js'
 import { registerTournamentRoutes } from './tournaments.js'
 import { registerInternalAuthRoutes } from './internal-auth.js'
-import { ensureMhcStandaloneClub, MHC_CLUB_ID, registerMhcRoutes } from './mhc.js'
+import { ensureMhcStandaloneClub, registerMhcRoutes } from './mhc.js'
 import { syncMlgEmployeeAvatars } from './mlg-directory.js'
 import { MlgApiError } from './mlg-mhc-api.js'
 import { registerNavigationRoutes } from './navigation.js'
@@ -1398,9 +1398,8 @@ export function createApp(database: AppDatabase) {
       },
     })
   })
-  const fetchClubForUser = async (clubId: string, userId: string) =>
-    database.get(
-      `SELECT c.*,
+  // Ba dấu `?` đầu tiên của SELECT đều là userId; mọi lời gọi phải truyền đúng [userId, userId, userId, ...].
+  const CLUB_QUERY_BASE = `SELECT c.*,
               (SELECT COUNT(*) FROM club_memberships cm WHERE cm.club_id = c.id) AS member_count,
               CASE WHEN m.user_id IS NULL THEN 0 ELSE 1 END AS is_joined,
               CASE
@@ -1413,35 +1412,83 @@ export function createApp(database: AppDatabase) {
               (SELECT COUNT(*) FROM club_join_requests r WHERE r.club_id = c.id AND r.status = 'PENDING') AS pending_request_count
        FROM clubs c
        LEFT JOIN club_memberships m ON m.club_id = c.id AND m.user_id = ?
-       LEFT JOIN club_join_requests jr ON jr.club_id = c.id AND jr.user_id = ? AND jr.status = 'PENDING'
-       WHERE c.id = ?`,
-      [userId, userId, userId, clubId],
-    )
+       LEFT JOIN club_join_requests jr ON jr.club_id = c.id AND jr.user_id = ? AND jr.status = 'PENDING'`
+
+  interface ClubRow extends Record<string, unknown> {
+    id: string
+    leader_user_id: string | null
+    visibility?: string | null
+    is_joined: number
+    is_mhc_club?: number | null
+    my_club_role?: string | null
+  }
+
+  // Đọc cờ is_mhc_club thay vì so sánh id cứng: đổi id CLB Hội MHC không làm hở chốt ràng buộc.
+  const isMhcLockedClub = (club: { is_mhc_club?: number | null }) => Boolean(club.is_mhc_club)
+
+  const fetchClubForUser = (clubId: string, userId: string) =>
+    database.get<ClubRow>(`${CLUB_QUERY_BASE} WHERE c.id = ?`, [userId, userId, userId, clubId])
+
+  const canSeeClub = (club: ClubRow, userId: string, isAdminOrHr: boolean) =>
+    isAdminOrHr ||
+    (club.visibility ?? 'PUBLIC') === 'PUBLIC' ||
+    club.leader_user_id === userId ||
+    Boolean(club.is_joined)
 
   app.get('/api/clubs', requireAuth, async (request, response) => {
     const auth = getAuth(request)
     const userId = auth.id
     const isAdminOrHr = auth.roles.includes('ADMIN') || auth.roles.includes('HR')
-    const data = await database.all(
-      `SELECT c.*,
-              (SELECT COUNT(*) FROM club_memberships cm WHERE cm.club_id = c.id) AS member_count,
-              CASE WHEN m.user_id IS NULL THEN 0 ELSE 1 END AS is_joined,
-              CASE
-                WHEN c.leader_user_id = ? THEN 'LEADER'
-                WHEN m.club_role IS NOT NULL THEN m.club_role
-                ELSE NULL
-              END AS my_club_role,
-              jr.status AS join_request_status,
-              jr.id AS join_request_id,
-              (SELECT COUNT(*) FROM club_join_requests r WHERE r.club_id = c.id AND r.status = 'PENDING') AS pending_request_count
-       FROM clubs c
-       LEFT JOIN club_memberships m ON m.club_id = c.id AND m.user_id = ?
-       LEFT JOIN club_join_requests jr ON jr.club_id = c.id AND jr.user_id = ? AND jr.status = 'PENDING'
+    const data = await database.all<ClubRow>(
+      `${CLUB_QUERY_BASE}
        WHERE (? = 1 OR COALESCE(c.visibility, 'PUBLIC') = 'PUBLIC' OR c.leader_user_id = ? OR m.user_id IS NOT NULL)
        ORDER BY member_count DESC, c.name ASC`,
       [userId, userId, userId, isAdminOrHr ? 1 : 0, userId],
     )
     return response.json({ data })
+  })
+
+  // Ngưỡng tối thiểu để không suy ra được danh tính người duy nhất trong phòng ban nhỏ.
+  const MIN_COLLEAGUE_HINT = 2
+
+  app.get('/api/clubs/suggestions', requireAuth, async (request, response) => {
+    const auth = getAuth(request)
+    const me = await database.get<{ department: string | null }>(
+      'SELECT department FROM users WHERE id=?',
+      [auth.id],
+    )
+    const department = me?.department?.trim()
+    if (!department) return response.json({ data: [] })
+
+    // Chỉ đếm ở CLB công khai và loại CLB Hội MHC: số liệu sức khỏe không được suy ra từ gợi ý.
+    const rows = await database.all<{ club_id: string; colleague_count: number }>(
+      `SELECT m.club_id, COUNT(*) AS colleague_count
+       FROM club_memberships m
+       JOIN clubs c ON c.id = m.club_id
+       JOIN users u ON u.id = m.user_id
+       WHERE u.department = ? AND m.user_id <> ?
+         AND c.status = 'ACTIVE'
+         AND COALESCE(c.visibility, 'PUBLIC') = 'PUBLIC'
+         AND COALESCE(c.is_mhc_club, 0) = 0
+       GROUP BY m.club_id
+       ORDER BY colleague_count DESC, m.club_id ASC`,
+      [department, auth.id],
+    )
+    return response.json({
+      data: rows
+        .filter((row) => Number(row.colleague_count) >= MIN_COLLEAGUE_HINT)
+        .map((row) => ({ clubId: row.club_id, colleagueCount: Number(row.colleague_count) })),
+    })
+  })
+
+  app.get('/api/clubs/:id', requireAuth, async (request, response) => {
+    const auth = getAuth(request)
+    const isAdminOrHr = auth.roles.includes('ADMIN') || auth.roles.includes('HR')
+    const club = await fetchClubForUser(String(request.params.id), auth.id)
+    // 404 thay vì 403 để CLB riêng tư không lộ là tồn tại.
+    if (!club || !canSeeClub(club, auth.id, isAdminOrHr))
+      return response.status(404).json({ error: 'CLUB_NOT_FOUND' })
+    return response.json({ data: club })
   })
 
   app.get('/api/clubs/invite/:code', requireAuth, async (request, response) => {
@@ -1573,7 +1620,11 @@ export function createApp(database: AppDatabase) {
       leader_user_id: string | null
       leader_name: string
       visibility?: string | null
-    }>('SELECT id,name,leader_user_id,leader_name,visibility FROM clubs WHERE id=?', [clubId])
+      is_mhc_club?: number | null
+    }>(
+      'SELECT id,name,leader_user_id,leader_name,visibility,is_mhc_club FROM clubs WHERE id=?',
+      [clubId],
+    )
     if (!club) return response.status(404).json({ error: 'CLUB_NOT_FOUND' })
 
     const membership = await database.get<{ club_role: string; source: string | null }>(
@@ -1588,7 +1639,7 @@ export function createApp(database: AppDatabase) {
        LIMIT 1`,
       [clubId, auth.id],
     )
-    const isMhcClub = clubId === MHC_CLUB_ID
+    const isMhcClub = isMhcLockedClub(club)
     const isMhcMandatory = isMhcClub || Boolean(mhcAssignment)
     const isAdminOrHr = auth.roles.includes('ADMIN') || auth.roles.includes('HR')
     const isMhcManager = auth.roles.includes('MHC_MANAGER')
@@ -1993,7 +2044,98 @@ export function createApp(database: AppDatabase) {
       })
     },
   )
-  app.post('/api/clubs/:id/membership', requireAuth, async (request, response) => {
+
+  app.delete('/api/clubs/:id/membership', requireAuth, async (request, response) => {
+    const clubId = String(request.params.id)
+    const auth = getAuth(request)
+    const userId = auth.id
+
+    const club = await database.get<{
+      id: string
+      name: string
+      leader_user_id: string | null
+      visibility?: string | null
+      is_mhc_club?: number | null
+    }>('SELECT id,name,leader_user_id,visibility,is_mhc_club FROM clubs WHERE id=?', [clubId])
+    if (!club) return response.status(404).json({ error: 'CLUB_NOT_FOUND' })
+
+    const existing = await database.get<{ club_id: string; club_role: string }>(
+      'SELECT club_id, club_role FROM club_memberships WHERE club_id=? AND user_id=?',
+      [clubId, userId],
+    )
+    if (!existing)
+      return response
+        .status(409)
+        .json({ error: 'NOT_A_MEMBER', message: 'Bạn chưa là thành viên của câu lạc bộ này.' })
+
+    if (isMhcLockedClub(club)) {
+      return response.status(400).json({
+        error: 'MHC_MANDATORY_CLUB',
+        message:
+          'CLB Hội MHC là hội sức khỏe bắt buộc. Bạn không thể tự rời — chỉ Quản lý MHC mới có quyền gỡ khỏi hội.',
+      })
+    }
+
+    if (club.leader_user_id === userId) {
+      return response.status(400).json({
+        error: 'LEADER_CANNOT_LEAVE',
+        message: 'Trưởng CLB không thể tự rời câu lạc bộ. Vui lòng bàn giao vai trò trưởng CLB trước.',
+      })
+    }
+
+    const activeMhcAssignment = await database.get<{ found: number }>(
+      `SELECT 1 AS found
+       FROM mhc_club_assignments a
+       JOIN mhc_members mm ON mm.id = a.member_id AND mm.status = 'ACTIVE'
+       WHERE a.club_id = ? AND a.ended_at IS NULL AND mm.user_id = ?
+       LIMIT 1`,
+      [clubId, userId],
+    )
+    if (activeMhcAssignment) {
+      return response.status(400).json({
+        error: 'MHC_ASSIGNMENT_REQUIRED',
+        message:
+          'CLB này thuộc diện rèn luyện bắt buộc của Hội MHC. Bạn không thể tự rời — chỉ Quản lý MHC mới có thể điều chỉnh hoặc xóa khỏi hội.',
+      })
+    }
+
+    await database.transaction(async (transaction) => {
+      await transaction.run('DELETE FROM club_memberships WHERE club_id=? AND user_id=?', [
+        clubId,
+        userId,
+      ])
+      await transaction.run('UPDATE clubs SET member_count=MAX(member_count-1,0) WHERE id=?', [
+        clubId,
+      ])
+      if (existing.club_role === 'DEPUTY') {
+        const stillLeadsOrDeputy = await transaction.get(
+          `SELECT 1 AS found FROM clubs WHERE leader_user_id=?
+           UNION
+           SELECT 1 AS found FROM club_memberships WHERE user_id=? AND club_role='DEPUTY'
+           LIMIT 1`,
+          [userId, userId],
+        )
+        if (!stillLeadsOrDeputy) {
+          const userRow = await transaction.get<{ roles: string }>(
+            'SELECT roles FROM users WHERE id=?',
+            [userId],
+          )
+          if (userRow) {
+            const roles = JSON.parse(userRow.roles) as string[]
+            if (roles.includes('CLUB_LEADER')) {
+              await transaction.run('UPDATE users SET roles=? WHERE id=?', [
+                JSON.stringify(roles.filter((role) => role !== 'CLUB_LEADER')),
+                userId,
+              ])
+            }
+          }
+        }
+      }
+    })
+    return response.json({ data: await fetchClubForUser(clubId, userId) })
+  })
+
+  app.post('/api/clubs/:id/join-request', requireAuth, async (request, response) => {
     const clubId = String(request.params.id)
     const auth = getAuth(request)
     const userId = auth.id
@@ -2009,99 +2151,41 @@ export function createApp(database: AppDatabase) {
       name: string
       leader_user_id: string | null
       visibility?: string | null
-    }>('SELECT id,name,leader_user_id,visibility FROM clubs WHERE id=?', [clubId])
+      is_mhc_club?: number | null
+    }>('SELECT id,name,leader_user_id,visibility,is_mhc_club FROM clubs WHERE id=?', [clubId])
     if (!club) return response.status(404).json({ error: 'CLUB_NOT_FOUND' })
 
-    const existing = await database.get<{ club_id: string; club_role: string }>(
-      'SELECT club_id, club_role FROM club_memberships WHERE club_id=? AND user_id=?',
+    const member = await database.get<{ club_id: string }>(
+      'SELECT club_id FROM club_memberships WHERE club_id=? AND user_id=?',
       [clubId, userId],
     )
+    if (member)
+      return response
+        .status(409)
+        .json({ error: 'ALREADY_MEMBER', message: 'Bạn đã là thành viên của câu lạc bộ này.' })
 
-    if (clubId === MHC_CLUB_ID) {
+    if (isMhcLockedClub(club)) {
       return response.status(400).json({
         error: 'MHC_MANDATORY_CLUB',
-        message: existing
-          ? 'CLB Hội MHC là hội sức khỏe bắt buộc. Bạn không thể tự rời — chỉ Quản lý MHC mới có quyền gỡ khỏi hội.'
-          : 'CLB Hội MHC chỉ tiếp nhận hội viên sau khám sức khỏe định kỳ do Ban Quản lý MHC xét duyệt.',
+        message:
+          'CLB Hội MHC chỉ tiếp nhận hội viên sau khám sức khỏe định kỳ do Ban Quản lý MHC xét duyệt.',
       })
     }
 
-    if (!existing && (club.visibility ?? 'PUBLIC') === 'PRIVATE') {
+    if ((club.visibility ?? 'PUBLIC') === 'PRIVATE') {
       return response.status(403).json({
         error: 'PRIVATE_CLUB',
         message: 'CLB riêng tư chỉ tiếp nhận thành viên do Trưởng/Phó CLB mời trực tiếp.',
       })
     }
 
-    if (existing) {
-      if (club.leader_user_id === userId) {
-        return response.status(400).json({
-          error: 'LEADER_CANNOT_LEAVE',
-          message: 'Trưởng CLB không thể tự rời câu lạc bộ. Vui lòng bàn giao vai trò trưởng CLB trước.',
-        })
-      }
-      const activeMhcAssignment = await database.get<{ found: number }>(
-        `SELECT 1 AS found
-         FROM mhc_club_assignments a
-         JOIN mhc_members mm ON mm.id = a.member_id AND mm.status = 'ACTIVE'
-         WHERE a.club_id = ? AND a.ended_at IS NULL AND mm.user_id = ?
-         LIMIT 1`,
-        [clubId, userId],
-      )
-      if (activeMhcAssignment) {
-        return response.status(400).json({
-          error: 'MHC_ASSIGNMENT_REQUIRED',
-          message:
-            'CLB này thuộc diện rèn luyện bắt buộc của Hội MHC. Bạn không thể tự rời — chỉ Quản lý MHC mới có thể điều chỉnh hoặc xóa khỏi hội.',
-        })
-      }
-      await database.transaction(async (transaction) => {
-        await transaction.run('DELETE FROM club_memberships WHERE club_id=? AND user_id=?', [
-          clubId,
-          userId,
-        ])
-        await transaction.run('UPDATE clubs SET member_count=MAX(member_count-1,0) WHERE id=?', [
-          clubId,
-        ])
-      })
-      if (existing.club_role === 'DEPUTY') {
-        const stillLeadsOrDeputy = await database.get(
-          `SELECT 1 AS found FROM clubs WHERE leader_user_id=?
-           UNION
-           SELECT 1 AS found FROM club_memberships WHERE user_id=? AND club_role='DEPUTY'
-           LIMIT 1`,
-          [userId, userId],
-        )
-        if (!stillLeadsOrDeputy) {
-          const userRow = await database.get<{ roles: string }>('SELECT roles FROM users WHERE id=?', [
-            userId,
-          ])
-          if (userRow) {
-            const roles = JSON.parse(userRow.roles) as string[]
-            if (roles.includes('CLUB_LEADER')) {
-              await database.run('UPDATE users SET roles=? WHERE id=?', [
-                JSON.stringify(roles.filter((role) => role !== 'CLUB_LEADER')),
-                userId,
-              ])
-            }
-          }
-        }
-      }
-      return response.json({ data: await fetchClubForUser(clubId, userId) })
-    }
-
     const pendingRequest = await database.get<{ id: string }>(
       "SELECT id FROM club_join_requests WHERE club_id=? AND user_id=? AND status='PENDING'",
       [clubId, userId],
     )
-
-    if (pendingRequest) {
-      await database.run(
-        "UPDATE club_join_requests SET status='CANCELLED', reviewed_at=? WHERE id=?",
-        [new Date().toISOString(), pendingRequest.id],
-      )
+    // Idempotent: gửi lại khi đang chờ duyệt không tạo yêu cầu trùng.
+    if (pendingRequest)
       return response.json({ data: await fetchClubForUser(clubId, userId) })
-    }
 
     const requestId = `club-req-${randomUUID()}`
     const now = new Date().toISOString()
@@ -2157,6 +2241,40 @@ export function createApp(database: AppDatabase) {
       }
     }
 
+    return response.json({ data: await fetchClubForUser(clubId, userId) })
+  })
+  app.delete('/api/clubs/:id/join-request', requireAuth, async (request, response) => {
+    const auth = getAuth(request)
+    const userId = String(auth.id)
+    const clubId = String(request.params.id)
+    const club = await fetchClubForUser(clubId, userId)
+    if (!club) return response.status(404).json({ error: 'CLUB_NOT_FOUND' })
+    const pending = await database.get<{ id: string }>(
+      `SELECT id FROM club_join_requests WHERE club_id = ? AND user_id = ? AND status = 'PENDING'`,
+      [clubId, userId],
+    )
+    if (!pending)
+      return response
+        .status(404)
+        .json({ error: 'NO_PENDING_REQUEST', message: 'Bạn không có yêu cầu tham gia nào đang chờ duyệt.' })
+    const now = new Date().toISOString()
+    await database.transaction(async (transaction) => {
+      await transaction.run(
+        `UPDATE club_join_requests SET status = 'CANCELLED', reviewed_at = ? WHERE id = ?`,
+        [now, pending.id],
+      )
+      await transaction.run(
+        `INSERT INTO audit_logs (id, actor_id, action, entity_type, entity_id, detail, created_at)
+         VALUES (?, ?, 'CLUB_JOIN_REQUEST_CANCEL', 'club', ?, ?, ?)`,
+        [
+          `audit-${randomUUID()}`,
+          userId,
+          clubId,
+          JSON.stringify({ requestId: pending.id }),
+          now,
+        ],
+      )
+    })
     return response.json({ data: await fetchClubForUser(clubId, userId) })
   })
   app.post('/api/clubs/proposals', requireAuth, async (request, response) => {

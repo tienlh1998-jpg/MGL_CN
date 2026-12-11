@@ -8,8 +8,8 @@ export interface ClubItem {
   description: string
   category: ClubCategory
   memberCount: number
-  meetingSchedule: string
-  location: string
+  meetingSchedule: string | null
+  location: string | null
   leaderName: string
   leaderUserId?: string | null
   isJoined: boolean

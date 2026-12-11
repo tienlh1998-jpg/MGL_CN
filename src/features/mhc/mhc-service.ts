@@ -415,7 +415,7 @@ export async function assignMhcClub(
   }
   saveMockAssignments([...next, created])
   const clubItem = await clubService.getClub(clubId)
-  if (clubItem && !clubItem.isJoined) await clubService.toggleMembership(clubId)
+  if (clubItem && !clubItem.isJoined) await clubService.requestJoin(clubId)
   return {
     id: created.id,
     clubId: created.clubId,

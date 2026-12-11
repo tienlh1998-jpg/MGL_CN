@@ -1,4 +1,4 @@
-import { CLUBS } from '@/features/clubs/mock-clubs-data'
+import { CLUBS, MOCK_CLUB_COLLEAGUE_SUGGESTIONS } from '@/features/clubs/mock-clubs-data'
 import type { ClubCategory, ClubDetailsData, ClubItem, ClubMemberRole } from '@/features/clubs/club-types'
 import { apiRequest, isApiMode } from '@/lib/api-client'
 
@@ -38,29 +38,41 @@ function delay(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 120))
 }
 
+async function applyMockMembership(id: string, joined: boolean): Promise<ClubItem> {
+  await delay()
+  const club = CLUBS.find((item) => item.id === id)
+  if (!club) throw new Error('Không tìm thấy câu lạc bộ.')
+  const memberships = loadMemberships()
+  memberships[id] = joined
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(memberships))
+  return withMembership(club)
+}
+
 export interface ClubFilters {
   q: string
   category: ClubCategory | ''
   joinedOnly: boolean
 }
 
+export interface ClubColleagueSuggestion {
+  clubId: string
+  colleagueCount: number
+}
+
+/** Một bộ đệ dùng cho cả mock và API để hai chế độ không lệch kết quả lọc. */
+function matchesClubFilters(club: ClubItem, filters: ClubFilters): boolean {
+  const q = filters.q.trim().toLocaleLowerCase('vi')
+  return (
+    (!q || `${club.name} ${club.description}`.toLocaleLowerCase('vi').includes(q)) &&
+    (!filters.category || club.category === filters.category) &&
+    (!filters.joinedOnly || club.isJoined || club.joinRequestStatus === 'PENDING')
+  )
+}
+
 const mockClubService = {
   async getClubs(filters: ClubFilters): Promise<ClubItem[]> {
     await delay()
-    const q = filters.q.trim().toLocaleLowerCase('vi')
-    return CLUBS.map(withMembership).filter((club) => {
-      const matchesQuery =
-        !q ||
-        [club.name, club.tagline, club.description, ...club.tags]
-          .join(' ')
-          .toLocaleLowerCase('vi')
-          .includes(q)
-      return (
-        matchesQuery &&
-        (!filters.category || club.category === filters.category) &&
-        (!filters.joinedOnly || club.isJoined)
-      )
-    })
+    return CLUBS.map(withMembership).filter((club) => matchesClubFilters(club, filters))
   },
   async getClub(id: string): Promise<ClubItem | null> {
     await delay()
@@ -85,16 +97,19 @@ const mockClubService = {
       pendingRequests: [],
     }
   },
-  async toggleMembership(id: string, _note?: string): Promise<ClubItem> {
+  async requestJoin(id: string, _note?: string): Promise<ClubItem> {
     void _note
+    return applyMockMembership(id, true)
+  },
+  async cancelJoinRequest(id: string): Promise<ClubItem> {
+    return applyMockMembership(id, false)
+  },
+  async leaveClub(id: string): Promise<ClubItem> {
+    return applyMockMembership(id, false)
+  },
+  async getColleagueSuggestions(): Promise<ClubColleagueSuggestion[]> {
     await delay()
-    const club = CLUBS.find((item) => item.id === id)
-    if (!club) throw new Error('Không tìm thấy câu lạc bộ.')
-    const memberships = loadMemberships()
-    const current = memberships[id] ?? club.isJoined
-    memberships[id] = !current
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(memberships))
-    return withMembership(club)
+    return MOCK_CLUB_COLLEAGUE_SUGGESTIONS.map((item) => ({ ...item }))
   },
   async submitProposal(input: ClubProposalInput): Promise<void> {
     await delay()
@@ -137,8 +152,9 @@ function mapApiClub(item: ApiClub): ClubItem {
     description: item.description,
     category: item.category,
     memberCount: item.member_count,
-    meetingSchedule: 'Lịch sinh hoạt cập nhật trên cổng nội bộ',
-    location: 'KCN Long Đức, Trà Vinh',
+    // Bang clubs chua co cot lich sinh hoat / dia diem; khong duoc che gia tri gia that nguoi dung thay.
+    meetingSchedule: null,
+    location: null,
     leaderName: item.leader_name,
     leaderUserId: item.leader_user_id ?? null,
     isJoined: Boolean(item.is_joined),
@@ -156,31 +172,36 @@ function mapApiClub(item: ApiClub): ClubItem {
 const apiClubService = {
   async getClubs(filters: ClubFilters) {
     const response = await apiRequest<{ data: ApiClub[] }>('/clubs')
-    const q = filters.q.trim().toLocaleLowerCase('vi')
-    return response.data
-      .map(mapApiClub)
-      .filter(
-        (club) =>
-          (!q || `${club.name} ${club.description}`.toLocaleLowerCase('vi').includes(q)) &&
-          (!filters.category || club.category === filters.category) &&
-          (!filters.joinedOnly || club.isJoined || club.joinRequestStatus === 'PENDING'),
-      )
+    return response.data.map(mapApiClub).filter((club) => matchesClubFilters(club, filters))
   },
   async getClub(id: string) {
-    return (
-      (await this.getClubs({ q: '', category: '', joinedOnly: false })).find(
-        (club) => club.id === id,
-      ) ?? null
-    )
+    const response = await apiRequest<{ data: ApiClub | null }>(`/clubs/${id}`)
+    return response.data ? mapApiClub(response.data) : null
   },
   async getClubDetails(id: string): Promise<ClubDetailsData | null> {
     const response = await apiRequest<{ data: ClubDetailsData }>(`/clubs/${id}/details`)
     return response.data
   },
-  async toggleMembership(id: string, note?: string) {
-    const response = await apiRequest<{ data: ApiClub }>(`/clubs/${id}/membership`, {
+  async getColleagueSuggestions(): Promise<ClubColleagueSuggestion[]> {
+    const response = await apiRequest<{ data: ClubColleagueSuggestion[] }>('/clubs/suggestions')
+    return response.data
+  },
+  async requestJoin(id: string, note?: string) {
+    const response = await apiRequest<{ data: ApiClub }>(`/clubs/${id}/join-request`, {
       method: 'POST',
       body: JSON.stringify(note ? { note } : {}),
+    })
+    return mapApiClub(response.data)
+  },
+  async cancelJoinRequest(id: string) {
+    const response = await apiRequest<{ data: ApiClub }>(`/clubs/${id}/join-request`, {
+      method: 'DELETE',
+    })
+    return mapApiClub(response.data)
+  },
+  async leaveClub(id: string) {
+    const response = await apiRequest<{ data: ApiClub }>(`/clubs/${id}/membership`, {
+      method: 'DELETE',
     })
     return mapApiClub(response.data)
   },

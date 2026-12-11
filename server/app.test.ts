@@ -439,6 +439,121 @@ describe('Mỹ Lan Connect API', () => {
     expect((cancelled.body as { data: { status: string } }).data.status).toBe('CANCELLED')
   })
 
+  it('tách endpoint xin gia nhập, hủy yêu cầu và rời CLB', async () => {
+    const { app, database } = setup()
+    const token = await login(app, 'ML-2022-084')
+    const auth = { Authorization: `Bearer ${token}` }
+
+    const detail = await request(app).get('/api/clubs/sach-tra').set(auth)
+    expect(detail.status).toBe(200)
+    expect((detail.body as { data: { name: string } }).data.name).toBe('CLB Sách & Trà Mỹ Lan')
+    expect((await request(app).get('/api/clubs/khong-ton-tai').set(auth)).status).toBe(404)
+
+    const created = await request(app)
+      .post('/api/clubs/sach-tra/join-request')
+      .set(auth)
+      .send({ note: 'Mình sinh hoạt được tối Thứ Năm.' })
+    expect(created.status).toBe(200)
+    expect((created.body as { data: { join_request_status: string } }).data.join_request_status).toBe(
+      'PENDING',
+    )
+
+    const repeated = await request(app).post('/api/clubs/sach-tra/join-request').set(auth).send({})
+    expect(repeated.status).toBe(200)
+    const requests = await database.all<{ n: number }>('SELECT COUNT(*) AS n FROM club_join_requests')
+    expect(requests[0]?.n).toBe(1)
+
+    expect((await request(app).post('/api/clubs/sach-tra/membership').set(auth)).status).toBe(404)
+    expect((await request(app).delete('/api/clubs/sach-tra/membership').set(auth)).status).toBe(409)
+
+    const cancelled = await request(app).delete('/api/clubs/sach-tra/join-request').set(auth)
+    expect(cancelled.status).toBe(200)
+    expect(
+      (cancelled.body as { data: { join_request_status: string | null } }).data.join_request_status,
+    ).toBeNull()
+    expect((await request(app).delete('/api/clubs/sach-tra/join-request').set(auth)).status).toBe(404)
+
+    const left = await request(app).delete('/api/clubs/cau-long-chien-binh/membership').set(auth)
+    expect(left.status).toBe(200)
+    expect((left.body as { data: { is_joined: number } }).data.is_joined).toBe(0)
+    const memberRow = await database.get<{ club_id: string }>(
+      'SELECT club_id FROM club_memberships WHERE club_id=? AND user_id=?',
+      ['cau-long-chien-binh', 'user-employee'],
+    )
+    expect(memberRow).toBeUndefined()
+
+    // Chốt MHC đọc từ cột is_mhc_club chứ không từ id: CLB thường gắn cờ cũng bị chặn xin gia nhập.
+    await database.run('UPDATE clubs SET is_mhc_club=1 WHERE id=?', ['sach-tra'])
+    const blocked = await request(app).post('/api/clubs/sach-tra/join-request').set(auth)
+    expect(blocked.status).toBe(400)
+    expect((blocked.body as { error: string }).error).toBe('MHC_MANDATORY_CLUB')
+  })
+
+  it('gợi ý CLB theo phòng ban, ẩn CLB riêng tư và CLB Hội MHC', async () => {
+    const { app, database } = setup()
+    const token = await login(app, 'ML-2022-084')
+    const auth = { Authorization: `Bearer ${token}` }
+    const department = 'Ban Chuyển đổi số & Truyền thông nội bộ'
+    const insertColleague = (id: string, colleagueDepartment: string) =>
+      database.run(
+        `INSERT INTO users
+         (id,employee_id,full_name,email,department,job_title,site,company,roles,password_hash,completed_onboarding)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          id,
+          `ML-COL-${id}`,
+          `Đồng nghiệp ${id}`,
+          `${id}@mylan.vn`,
+          colleagueDepartment,
+          'Specialist',
+          'KCN Long Đức, Trà Vinh',
+          'Mỹ Lan Group',
+          JSON.stringify(['EMPLOYEE']),
+          'mock',
+          1,
+        ],
+      )
+    const insertMembership = (clubId: string, userId: string, joinedAt: string) =>
+      database.run(
+        'INSERT INTO club_memberships (club_id,user_id,joined_at) VALUES (?,?,?)',
+        [clubId, userId, joinedAt],
+      )
+
+    await Promise.all([insertColleague('user-dc-1', department), insertColleague('user-dc-2', department), insertColleague('user-other-1', 'Khối Sản xuất')])
+    // Hai đồng nghiệp cùng phòng ban, đủ ngưỡng gợi ý.
+    await insertMembership('sach-tra', 'user-dc-1', '2026-10-01T08:00:00+07:00')
+    await insertMembership('sach-tra', 'user-dc-2', '2026-10-02T08:00:00+07:00')
+    // Dưới ngưỡng 2 đồng nghiệp thì không đủ an toàn để gợi ý.
+    await insertMembership('bong-da', 'user-dc-1', '2026-10-03T08:00:00+07:00')
+    // Khác phòng ban, cùng phòng ban ở CLB riêng tư và CLB Hội MHC đều phải bị loại.
+    await insertMembership('eco-run', 'user-other-1', '2026-10-04T08:00:00+07:00')
+    await database.run(
+      `INSERT INTO clubs (id,name,category,description,leader_name,member_count,status,visibility)
+       VALUES ('clb-kho','CLB Nội bộ','LIFESTYLE','CLB riêng tư','A',0,'ACTIVE','PRIVATE')`,
+    )
+    await insertMembership('clb-kho', 'user-dc-1', '2026-10-05T08:00:00+07:00')
+    await insertMembership('clb-kho', 'user-dc-2', '2026-10-05T08:05:00+07:00')
+    await database.run(
+      `INSERT INTO clubs (id,name,category,description,leader_name,member_count,status,is_mhc_club)
+       VALUES ('clb-suc-khoe','CLB Sức khỏe','SPORT','CLB hội MHC','A',0,'ACTIVE',1)`,
+    )
+    await insertMembership('clb-suc-khoe', 'user-dc-1', '2026-10-06T08:00:00+07:00')
+    await insertMembership('clb-suc-khoe', 'user-dc-2', '2026-10-07T08:00:00+07:00')
+
+    const response = await request(app).get('/api/clubs/suggestions').set(auth)
+    expect(response.status).toBe(200)
+    const data = (response.body as { data: Array<{ clubId: string; colleagueCount: number }> }).data
+    const byId = new Map(data.map((item) => [item.clubId, item.colleagueCount]))
+    expect(byId.get('sach-tra')).toBe(2)
+    expect(byId.has('bong-da')).toBe(false)
+    expect(byId.has('eco-run')).toBe(false)
+    expect(byId.has('clb-kho')).toBe(false)
+    expect(byId.has('clb-suc-khoe')).toBe(false)
+
+    // Đường dẫn gợi ý không được bị GET /clubs/:id bắt mất.
+    expect((await request(app).get('/api/clubs/suggestions')).status).toBe(401)
+  })
+
   it('đồng bộ CLB, cộng đồng, thông báo và lời cảm ơn', async () => {
     const { app, database } = setup()
     const token = await login(app, 'ML-2022-084')
@@ -446,7 +561,7 @@ describe('Mỹ Lan Connect API', () => {
     const clubs = await request(app).get('/api/clubs').set(auth)
     expect(clubs.status).toBe(200)
     expect((clubs.body as { data: unknown[] }).data).toHaveLength(4)
-    expect((await request(app).post('/api/clubs/sach-tra/membership').set(auth)).status).toBe(200)
+    expect((await request(app).post('/api/clubs/sach-tra/join-request').set(auth).send({})).status).toBe(200)
 
     const created = await request(app).post('/api/community/posts').set(auth).send({
       authorName: 'Kẻ Mạo Danh',

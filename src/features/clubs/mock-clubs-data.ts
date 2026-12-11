@@ -105,3 +105,11 @@ export const CLUB_CATEGORY_LABELS = {
   LIFESTYLE: 'Sở thích & Phong cách sống',
   VOLUNTEER: 'Thiện nguyện',
 } as const
+
+/** Số liệu demo cho chế độ mock; chế độ API lấy số thật từ GET /clubs/suggestions. */
+export const MOCK_CLUB_COLLEAGUE_SUGGESTIONS = [
+  { clubId: 'sach-tra', colleagueCount: 14 },
+  { clubId: 'green-life', colleagueCount: 9 },
+  { clubId: 'nhiep-anh-media', colleagueCount: 6 },
+  { clubId: 'toastmasters', colleagueCount: 3 },
+] as const

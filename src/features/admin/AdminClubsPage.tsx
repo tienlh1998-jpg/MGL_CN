@@ -194,7 +194,8 @@ export function AdminClubsPage() {
               />
             )}
             <p className="mt-3 text-xs text-text-muted">
-              {club.meetingSchedule} · {club.location}
+              {[club.meetingSchedule, club.location].filter(Boolean).join(' · ') ||
+                'Chưa cập nhật lịch sinh hoạt và địa điểm'}
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
               <Link to={`/clubs/${club.id}`} className="inline-flex font-bold text-primary">

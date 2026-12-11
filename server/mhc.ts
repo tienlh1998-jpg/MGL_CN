@@ -86,6 +86,7 @@ export async function ensureMhcStandaloneClub(database: AppDatabase): Promise<vo
       ],
     )
   }
+  await database.run('UPDATE clubs SET is_mhc_club=1 WHERE id=?', [MHC_CLUB_ID])
   await syncMhcStandaloneClubMembers(database)
 }
 const ADMIN_ROLES = ['HR', 'ADMIN', MHC_MANAGER] as const
