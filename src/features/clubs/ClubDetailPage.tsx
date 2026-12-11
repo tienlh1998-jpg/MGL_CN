@@ -53,7 +53,13 @@ import {
   useUpdateMyClubVisibility,
 } from '@/features/club-leader/club-leader-query'
 import type { LeaderSession } from '@/features/club-leader/club-leader-types'
-import { useClub, useClubDetails, useToggleClubMembership } from '@/features/clubs/club-query'
+import {
+  useCancelClubJoinRequest,
+  useClub,
+  useClubDetails,
+  useJoinClub,
+  useLeaveClub,
+} from '@/features/clubs/club-query'
 import type { ClubCategory } from '@/features/clubs/club-types'
 import { CLUB_CATEGORY_LABELS } from '@/features/clubs/mock-clubs-data'
 import { CommunityPostCard } from '@/features/community/CommunityPostCard'
@@ -110,7 +116,11 @@ export function ClubDetailPage() {
 
   const clubQuery = useClub(clubId)
   const detailsQuery = useClubDetails(clubId)
-  const membership = useToggleClubMembership()
+  const joinClub = useJoinClub()
+  const cancelJoinRequest = useCancelClubJoinRequest()
+  const leaveClub = useLeaveClub()
+  const isMembershipPending =
+    joinClub.isPending || cancelJoinRequest.isPending || leaveClub.isPending
   const reviewMutation = useReviewClubJoinRequest(clubId ?? '')
   const roleMutation = useUpdateClubMemberRole(clubId ?? '')
   const deleteSessionMutation = useDeleteMyClubSession(clubId ?? '')
@@ -179,7 +189,7 @@ export function ClubDetailPage() {
   const memberUserIds = new Set((details?.members ?? []).map((m) => m.userId))
 
   const handleSubmitJoinRequest = () => {
-    membership.mutate(
+    joinClub.mutate(
       { id: club.id, note: joinNote.trim() || undefined },
       {
         onSuccess: (updated) => {
@@ -200,17 +210,23 @@ export function ClubDetailPage() {
     )
   }
 
-  const handleCancelOrLeave = () => {
-    membership.mutate(club.id, {
-      onSuccess: (updated) => {
-        if (isPendingRequest) {
-          toast(`Đã hủy yêu cầu xin gia nhập ${updated.name}.`, { variant: 'info' })
-        } else if (!updated.isJoined) {
-          toast(`Đã rời ${updated.name}.`, { variant: 'info' })
-        }
-      },
+  const handleLeaveClub = () => {
+    if (!window.confirm(`Bạn chắc chắn muốn rời ${club.name}? Bạn sẽ mất quyền xem bảng tin nội bộ của CLB.`))
+      return
+    leaveClub.mutate(club.id, {
+      onSuccess: (updated) => toast(`Đã rời ${updated.name}.`, { variant: 'info' }),
       onError: (err) =>
-        toast(err instanceof Error ? err.message : 'Không thể thực hiện thao tác.', {
+        toast(err instanceof Error ? err.message : 'Không thể rời câu lạc bộ.', {
+          variant: 'error',
+        }),
+    })
+  }
+
+  const handleCancelJoinRequest = () => {
+    cancelJoinRequest.mutate(club.id, {
+      onSuccess: (updated) => toast(`Đã hủy yêu cầu xin gia nhập ${updated.name}.`, { variant: 'info' }),
+      onError: (err) =>
+        toast(err instanceof Error ? err.message : 'Không thể hủy yêu cầu.', {
           variant: 'error',
         }),
     })
@@ -371,10 +387,11 @@ export function ClubDetailPage() {
             </span>
             <span className="inline-flex items-center gap-1.5">
               <CalendarDays aria-hidden="true" className="size-4 text-primary" />{' '}
-              {club.meetingSchedule}
+              {club.meetingSchedule ?? 'Chưa cập nhật lịch sinh hoạt'}
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <MapPin aria-hidden="true" className="size-4 text-navy" /> {club.location}
+              <MapPin aria-hidden="true" className="size-4 text-navy" />{' '}
+              {club.location ?? 'Chưa cập nhật địa điểm'}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -412,9 +429,9 @@ export function ClubDetailPage() {
                 ) : (
                   <Button
                     size="sm"
-                    loading={membership.isPending}
+                    loading={isMembershipPending}
                     variant="secondary"
-                    onClick={handleCancelOrLeave}
+                    onClick={handleLeaveClub}
                     title="Bấm để rời khỏi câu lạc bộ"
                   >
                     <Check aria-hidden="true" className="size-4 text-teal" />
@@ -429,10 +446,10 @@ export function ClubDetailPage() {
                   Đang chờ Ban chủ nhiệm duyệt
                 </Badge>
                 <Button
-                  loading={membership.isPending}
+                  loading={isMembershipPending}
                   variant="secondary"
                   size="sm"
-                  onClick={handleCancelOrLeave}
+                  onClick={handleCancelJoinRequest}
                 >
                   Hủy yêu cầu
                 </Button>
@@ -448,7 +465,7 @@ export function ClubDetailPage() {
               </Badge>
             ) : (
               <Button
-                loading={membership.isPending}
+                loading={isMembershipPending}
                 variant="primary"
                 onClick={() => setShowJoinForm((prev) => !prev)}
               >
@@ -540,7 +557,7 @@ export function ClubDetailPage() {
                 className="h-11 flex-1 rounded-lg border border-border bg-surface px-3.5 text-sm outline-none focus:border-primary"
               />
               <div className="flex gap-2">
-                <Button loading={membership.isPending} onClick={handleSubmitJoinRequest}>
+                <Button loading={isMembershipPending} onClick={handleSubmitJoinRequest}>
                   Gửi yêu cầu
                 </Button>
                 <Button
@@ -625,8 +642,12 @@ export function ClubDetailPage() {
           <aside className="flex flex-col gap-4 lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] lg:overflow-y-auto lg:pr-0.5">
             <section className="rounded-xl border border-border bg-surface p-5 shadow-card">
               <h2 className="font-heading text-base font-bold text-navy">Lịch sinh hoạt định kỳ</h2>
-              <p className="mt-2.5 text-sm font-semibold text-text">{club.meetingSchedule}</p>
-              <p className="mt-1 text-sm text-text-muted">{club.location}</p>
+              <p className="mt-2.5 text-sm font-semibold text-text">
+                {club.meetingSchedule ?? 'Chưa cập nhật — trưởng CLB sẽ bổ sung sau'}
+              </p>
+              <p className="mt-1 text-sm text-text-muted">
+                {club.location ?? 'Chưa xác định địa điểm sinh hoạt'}
+              </p>
               {canViewInternal && (
                 <button
                   type="button"

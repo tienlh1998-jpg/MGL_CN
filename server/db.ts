@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { SqliteDatabase } from './data-store.js'
+import { MHC_CLUB_ID } from './mhc.js'
 import { defaultEmployeeNavVisibility, EMPLOYEE_NAV_KEYS } from './navigation-defaults.js'
 
 export interface DatabaseOptions {
@@ -62,6 +63,7 @@ export function createSqliteDatabase(options: DatabaseOptions = {}) {
       image_url TEXT,
       logo_url TEXT,
       mhc_eligible INTEGER NOT NULL DEFAULT 0,
+      is_mhc_club INTEGER NOT NULL DEFAULT 0,
       leader_user_id TEXT REFERENCES users(id)
     );
     CREATE TABLE IF NOT EXISTS registrations (
@@ -680,6 +682,19 @@ export function createSqliteDatabase(options: DatabaseOptions = {}) {
   database
     .prepare('INSERT OR IGNORE INTO schema_migrations (version,name,applied_at) VALUES (21,?,?)')
     .run('approval_review_note', new Date().toISOString())
+
+  const clubMhcFlagColumns = database.prepare('PRAGMA table_info(clubs)').all() as Array<{
+    name: string
+  }>
+  if (!clubMhcFlagColumns.some((column) => column.name === 'is_mhc_club')) {
+    database.exec('ALTER TABLE clubs ADD COLUMN is_mhc_club INTEGER NOT NULL DEFAULT 0')
+    database
+      .prepare('UPDATE clubs SET is_mhc_club = 1 WHERE id = ?')
+      .run(MHC_CLUB_ID)
+  }
+  database
+    .prepare('INSERT OR IGNORE INTO schema_migrations (version,name,applied_at) VALUES (23,?,?)')
+    .run('club_is_mhc_club', new Date().toISOString())
 
   if (options.seed !== false) seedDatabase(database)
   database

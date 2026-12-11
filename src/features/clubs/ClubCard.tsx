@@ -64,16 +64,20 @@ export function ClubCard({ club }: { club: ClubItem }) {
             <dt className="sr-only">Thành viên</dt>
             <dd>{club.memberCount} thành viên</dd>
           </div>
-          <div className="flex items-center gap-2">
-            <CalendarDays aria-hidden="true" className="size-4 text-primary" />
-            <dt className="sr-only">Lịch sinh hoạt</dt>
-            <dd>{club.meetingSchedule}</dd>
-          </div>
-          <div className="flex items-center gap-2">
-            <MapPin aria-hidden="true" className="size-4 text-navy" />
-            <dt className="sr-only">Địa điểm</dt>
-            <dd className="line-clamp-1">{club.location}</dd>
-          </div>
+          {club.meetingSchedule && (
+            <div className="flex items-center gap-2">
+              <CalendarDays aria-hidden="true" className="size-4 text-primary" />
+              <dt className="sr-only">Lịch sinh hoạt</dt>
+              <dd>{club.meetingSchedule}</dd>
+            </div>
+          )}
+          {club.location && (
+            <div className="flex items-center gap-2">
+              <MapPin aria-hidden="true" className="size-4 text-navy" />
+              <dt className="sr-only">Địa điểm</dt>
+              <dd className="line-clamp-1">{club.location}</dd>
+            </div>
+          )}
         </dl>
         <span className="mt-auto inline-flex min-h-10 items-center justify-center rounded-lg bg-primary/10 px-4 text-sm font-bold text-primary-strong transition-colors group-hover:bg-primary group-hover:text-white">
           Xem câu lạc bộ
